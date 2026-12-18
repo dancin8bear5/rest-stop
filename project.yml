@@ -1,0 +1,26 @@
+# Build the Xcode project on the Mac:  brew install xcodegen && xcodegen && open RestStop.xcodeproj
+name: RestStop
+options:
+  bundleIdPrefix: com.reststop
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  RestStop:
+    path: .
+targets:
+  RestStop:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - package: RestStop
+        product: RestStopCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_KEY_CFBundleDisplayName: Rest Stop
+        INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: Finds rest areas, gas and food ahead of you.
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
