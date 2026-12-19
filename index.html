@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0a0a0a">
+<title>Rest Stop</title>
+<style>
+  * { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: #0a0a0a; color: #fff; overflow: hidden;
+    font-family: ui-rounded, "SF Pro Rounded", system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; gap: 6px;
+    padding: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-right))
+             max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left)); }
+  header, footer { display: flex; justify-content: space-between; padding: 2px 10px; color: #8a8a8a;
+    font: 600 1.15rem ui-monospace, Menlo, monospace; }
+  footer { font-size: .75rem; font-weight: 400; }
+  footer a { color: inherit; }
+  main { flex: 1; display: grid; grid-template: 1fr 1fr / 1fr 1fr; gap: 6px; min-height: 0; }
+  .tile { background: #1c1c1c; border-radius: 22px; padding: 14px; color: #fff; text-decoration: none;
+    display: flex; flex-direction: column; gap: 2px; overflow: hidden; min-width: 0; }
+  .tile:active { background: #2a2a2a; }
+  .kind { font-size: clamp(1.3rem, 5vmin, 2.2rem); font-weight: 800; color: var(--c); }
+  .miles { font-size: clamp(2.6rem, 13vmin, 6rem); font-weight: 900; line-height: 1; white-space: nowrap; }
+  .miles small { font-size: .4em; font-weight: 700; color: #8a8a8a; }
+  .name { font-size: clamp(1rem, 4vmin, 1.6rem); font-weight: 600; color: #8a8a8a;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .closed .name { color: #ff453a; }
+  .next { font-size: clamp(.95rem, 3.6vmin, 1.4rem); font-weight: 600; }
+  .dim { opacity: .45; }
+  .none { font-size: clamp(1.1rem, 4.5vmin, 1.8rem); color: #8a8a8a; margin-top: 6px; }
+  #start { position: fixed; inset: 0; background: #0a0a0a; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; padding: 24px; text-align: center; }
+  #start button { font: 800 1.6rem inherit; font-family: inherit; padding: 22px 44px; border: 0;
+    border-radius: 22px; background: #32d74b; color: #000; }
+  #start p { color: #8a8a8a; max-width: 22rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><span id="dir">—</span><span id="mph"></span></header>
+<main id="tiles"></main>
+<footer><span id="status">waiting for GPS</span><span>data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a></span></footer>
+<div id="start">
+  <h1>Rest Stop</h1>
+  <button id="go">START</button>
+  <p id="startMsg">Shows the nearest rest area, gas, Chick-fil-A and McDonald's ahead of you. Needs your location.</p>
+</div>
+<script>
+"use strict";
+// ---------- settings ----------
+const CONE_DEG = 45;        // how far off your direction still counts as "ahead"
+const MAX_MI = 50;          // ignore anything further
+const GAS_MI = 20;          // gas is everywhere: search a smaller circle
+const REFRESH_MI = 2;       // search again after this many miles...
+const REFRESH_TURN = 60;    // ...or a turn this sharp
+const RETRY_MS = 30000;     // wait this long after a failed search
+const OVERPASS = "https://overpass-api.de/api/interpreter";
+const KINDS = [
+  { id: "rest", label: "REST", color: "#64d2ff" },
+  { id: "gas",  label: "GAS",  color: "#32d74b" },
+  { id: "cfa",  label: "CFA",  color: "#ff453a" },
+  { id: "mcd",  label: "McD",  color: "#ffd60a" },
+];
+
+// ---------- geometry ----------
+const rad = d => d * Math.PI / 180;
+function miles(a, b) {
+  const dp = rad(b.lat - a.lat), dl = rad(b.lon - a.lon);
+  const h = Math.sin(dp / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dl / 2) ** 2;
+  return 2 * 3958.7613 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+function bearing(a, b) {
+  const dl = rad(b.lon - a.lon);
+  const y = Math.sin(dl) * Math.cos(rad(b.lat));
+  const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(dl);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+function angleBetween(a, b) { const d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; }
+
+// ---------- which stops are ahead ----------
+// course null = direction unknown: everything in range counts.
+function ahead(stops, pos, course) {
+  return stops
+    .map(s => ({ stop: s, mi: miles(pos, s) }))
+    .filter(h => h.mi <= MAX_MI && (course == null || angleBetween(course, bearing(pos, h.stop)) <= CONE_DEG))
+    .sort((a, b) => a.mi - b.mi);
+}
+function isClosed(stop, now) { return stop.kind === "cfa" && now.getDay() === 0; } // Chick-fil-A: never open Sunday
+function tiles(stops, pos, course, now) {
+  const hits = ahead(stops, pos, course);
+  return KINDS.map(k => {
+    const mine = hits.filter(h => h.stop.kind === k.id);
+    const nearest = mine[0] || null;
+    const closed = !!nearest && isClosed(nearest.stop, now);
+    const nextOpen = closed ? (mine.slice(1).find(h => !isClosed(h.stop, now)) || null) : null;
+    return { kind: k, nearest, closed, nextOpen };
+  });
+}
+
+// ---------- place search (OpenStreetMap) ----------
+function query(pos) {
+  const at = m => `(around:${Math.round(m * 1609.344)},${pos.lat.toFixed(5)},${pos.lon.toFixed(5)})`;
+  return `[out:json][timeout:25];(
+    nwr["highway"~"^(rest_area|services)$"]${at(MAX_MI)};
+    nwr["amenity"="fuel"]${at(GAS_MI)};
+    nwr["amenity"="fast_food"]["brand"~"chick-fil-a|mcdonald",i]${at(MAX_MI)};
+    nwr["amenity"="fast_food"]["name"~"chick-fil-a|mcdonald",i]${at(MAX_MI)};
+  );out center tags;`;
+}
+function toStop(e) {
+  const t = e.tags || {}, lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
+  if (lat == null || lon == null) return null;
+  const brand = `${t.brand || ""} ${t.name || ""}`.toLowerCase();
+  let kind, name;
+  if (t.highway === "rest_area" || t.highway === "services") { kind = "rest"; name = t.name || (t.highway === "services" ? "Service plaza" : "Rest area"); }
+  else if (t.amenity === "fuel") { kind = "gas"; name = t.brand || t.name || "Gas"; }
+  else if (brand.includes("chick-fil-a")) { kind = "cfa"; name = "Chick-fil-A"; }
+  else if (brand.includes("mcdonald")) { kind = "mcd"; name = "McDonald's"; }
+  else return null;
+  return { id: `${e.type}${e.id}`, kind, name, lat, lon };
+}
+async function searchPlaces(pos) {
+  const res = await fetch(OVERPASS, { method: "POST", body: new URLSearchParams({ data: query(pos) }) });
+  if (!res.ok) throw new Error(`search failed (${res.status})`);
+  return (await res.json()).elements.map(toStop).filter(Boolean);
+}
+
+// ---------- state ----------
+const S = { pos: null, course: null, mph: null, stops: [], lastSearch: null, searching: false,
+            retryAt: 0, updated: null, error: null };
+const $ = id => document.getElementById(id);
+const DEMO = new URLSearchParams(location.search).has("demo");
+
+function onFix(fix) { // fix: {lat, lon, heading (deg or null), speed (m/s or null)}
+  const prev = S.pos, pos = { lat: fix.lat, lon: fix.lon };
+  // Direction: trust the phone when moving; else work it out from the last fix; else keep the old one.
+  if (fix.heading != null && !Number.isNaN(fix.heading) && (fix.speed ?? 0) > 2) S.course = fix.heading;
+  else if (prev && miles(prev, pos) > 0.02) S.course = bearing(prev, pos);
+  S.pos = pos;
+  S.mph = fix.speed != null && fix.speed >= 0 ? fix.speed * 2.23694 : null;
+  render();
+  maybeSearch();
+}
+function needsSearch() {
+  if (S.searching || Date.now() < S.retryAt) return false;
+  const last = S.lastSearch;
+  if (!last) return true;
+  if (miles(last.pos, S.pos) >= REFRESH_MI) return true;
+  return last.course != null && S.course != null && angleBetween(last.course, S.course) >= REFRESH_TURN;
+}
+async function maybeSearch() {
+  if (!needsSearch()) return;
+  S.searching = true;
+  const at = { pos: S.pos, course: S.course };
+  try {
+    S.stops = DEMO ? demoStops() : await searchPlaces(at.pos);
+    S.lastSearch = at; S.updated = Date.now(); S.error = null;
+  } catch (e) {
+    S.error = navigator.onLine === false ? "no signal" : e.message;
+    S.retryAt = Date.now() + RETRY_MS;
+  }
+  S.searching = false;
+  render();
+}
+
+// ---------- screen ----------
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmt = mi => (mi < 10 ? mi.toFixed(1) : Math.round(mi)) + "<small> mi</small>";
+const mapsLink = s => `https://maps.apple.com/?daddr=${s.lat},${s.lon}&dirflg=d`;
+const compass = d => ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(d / 45) % 8];
+
+function render() {
+  $("dir").textContent = S.course == null ? "—" : `${compass(S.course)} ▲`;
+  $("mph").textContent = S.mph == null ? "" : `${Math.round(S.mph)} mph`;
+  const list = S.pos ? tiles(S.stops, S.pos, S.course, new Date()) : KINDS.map(k => ({ kind: k }));
+  $("tiles").innerHTML = list.map(t => {
+    const head = `<div class="kind">${t.kind.label}</div>`;
+    if (!t.nearest) {
+      const msg = !S.pos ? "…" : S.updated ? "none ahead" : S.error ? "no data" : "searching";
+      return `<div class="tile" style="--c:${t.kind.color}">${head}<div class="none">${msg}</div></div>`;
+    }
+    const target = t.closed ? t.nextOpen?.stop : t.nearest.stop; // a closed stop is no use
+    const cls = `tile${t.closed ? " closed" : ""}${t.closed && !t.nextOpen ? " dim" : ""}`;
+    const body = `${head}<div class="miles">${fmt(t.nearest.mi)}</div>
+      <div class="name">${t.closed ? "CLOSED" : esc(t.nearest.stop.name)}</div>
+      ${t.nextOpen ? `<div class="next">open in ${fmt(t.nextOpen.mi)}</div>` : ""}`;
+    return target
+      ? `<a class="${cls}" style="--c:${t.kind.color}" href="${mapsLink(target)}">${body}</a>`
+      : `<div class="${cls}" style="--c:${t.kind.color}">${body}</div>`;
+  }).join("");
+  const age = S.updated ? Math.round((Date.now() - S.updated) / 60000) : null;
+  $("status").textContent = S.error ? `${S.error} · retrying`
+    : !S.pos ? "waiting for GPS"
+    : age == null ? "searching…" : age < 1 ? "updated just now" : `updated ${age} min ago`;
+}
+
+// ---------- start ----------
+let wakeLock = null;
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") keepAwake(); });
+
+function start() {
+  if (DEMO) { $("start").hidden = true; return runDemo(); }
+  if (!navigator.geolocation) return ($("startMsg").textContent = "This browser has no location support.");
+  $("start").hidden = true;
+  keepAwake();
+  navigator.geolocation.watchPosition(
+    p => onFix({ lat: p.coords.latitude, lon: p.coords.longitude, heading: p.coords.heading, speed: p.coords.speed }),
+    err => {
+      if (err.code === err.PERMISSION_DENIED) {
+        $("start").hidden = false;
+        $("startMsg").textContent = "Location is blocked. Allow it for this site in your browser settings, then reload.";
+      } else { S.error = "no GPS fix"; render(); }
+    },
+    { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+}
+$("go").addEventListener("click", start);
+setInterval(render, 30000); // keeps "updated N min ago" honest
+render();
+if (DEMO) start();
+
+// ---------- demo: add ?demo to the address. Fake drive north on I-65, no network. ----------
+function demoStops() {
+  const s = (id, kind, name, lat) => ({ id, kind, name, lat, lon: -85.86 });
+  return [s("r1", "rest", "Rest area", 37.874), s("r2", "rest", "Rest area", 38.15), s("r0", "rest", "Behind you", 37.6),
+          s("g1", "gas", "Shell", 37.758), s("g2", "gas", "Pilot", 37.95),
+          s("c1", "cfa", "Chick-fil-A", 37.83), s("c2", "cfa", "Chick-fil-A", 38.2),
+          s("m1", "mcd", "McDonald's", 37.96)];
+}
+function runDemo() {
+  let lat = 37.70;
+  const tick = () => { onFix({ lat, lon: -85.86, heading: 0, speed: 30.4 }); lat += 0.0005; };
+  tick(); setInterval(tick, 1000);
+}
+</script>
+</body>
+</html>

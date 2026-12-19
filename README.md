@@ -1,26 +1,24 @@
 # Rest Stop
 
-iPhone app. Four big tiles: nearest rest area, gas, Chick-fil-A and McDonald's **ahead of you**. Tap a tile for directions.
+One web page. Four big tiles: nearest rest area, gas, Chick-fil-A and McDonald's **ahead of you**. Tap a tile for directions in Apple Maps.
 
-| Folder | What |
+Everything is in `index.html`. No build, no accounts, no keys.
+
+| What | How |
 |---|---|
-| `Sources/RestStopCore` | Pure logic: distance, "ahead" filter, tiles, refresh rule. Tested. |
-| `App` | SwiftUI screen, GPS, MapKit search. Needs Xcode. |
-| `scripts/fetch_rest_areas.py` | Pulls US rest areas from OpenStreetMap into the app. |
+| Location + direction | The browser's GPS |
+| Places | OpenStreetMap (Overpass), free |
+| Refresh | Re-sorts every GPS tick; searches again every 2 miles or on a big turn |
+| Closed | Chick-fil-A on Sunday |
 
-## Run it (Mac)
-```sh
-python3 scripts/fetch_rest_areas.py     # real rest-area data (the checked-in file is one sample row)
-brew install xcodegen && xcodegen
-open RestStop.xcodeproj                 # pick your iPhone, Run
-```
+## Use
+- Must be served over **https** (phones block GPS otherwise).
+- Open it, tap START, allow location.
+- iPhone: Share → Add to Home Screen for full screen.
+- Try it with no GPS: add `?demo` to the address.
 
-## Test the logic (any machine)
-```sh
-swift test
-```
-
-## Not done
-- CarPlay (needs Apple's entitlement).
-- Opening hours: only the "Chick-fil-A closed Sunday" rule.
-- "Your side of the road": ahead-only for now.
+## Limits
+- Needs signal to search. Keeps showing the last results without it.
+- Parked = direction unknown, so it shows stops all around you until you move.
+- Screen can still sleep on old iPhones (before iOS 16.4).
+- The Swift app this replaced is in commit `27a08c2`.
