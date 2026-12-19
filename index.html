@@ -6,6 +6,9 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#0a0a0a">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-512.png">
+<meta name="apple-mobile-web-app-title" content="Rest Stop">
 <title>Rest Stop</title>
 <style>
   * { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
@@ -42,7 +45,7 @@
 <body>
 <header><span id="dir">—</span><span id="mph"></span></header>
 <main id="tiles"></main>
-<footer><span id="status">waiting for GPS</span><span>data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a></span></footer>
+<footer><span id="status">waiting for GPS</span><span>© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · <a href="https://overturemaps.org">Overture</a></span></footer>
 <div id="start">
   <h1>Rest Stop</h1>
   <button id="go">START</button>
@@ -53,18 +56,8 @@
 // ---------- settings ----------
 const CONE_DEG = 45;        // how far off your direction still counts as "ahead"
 const MAX_MI = 50;          // ignore anything further
-const GAS_MI = 20;          // gas is everywhere: search a smaller circle
-const REFRESH_MI = 2;       // search again after this many miles...
-const REFRESH_TURN = 40;    // ...or a turn this sharp
-const RETRY_MS = 30000;     // wait this long after a failed search
-const SERVER_MS = 15000;    // give each server this long, then try the next
-const CACHE_HOURS = 6;      // reuse saved results this long after a reload
-// Free public OpenStreetMap search servers. They get busy, so there are spares.
-const SERVERS = [
-  "https://overpass-api.de/api/interpreter",
-  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-  "https://overpass.private.coffee/api/interpreter",
-];
+const SIDE_MI = 15;         // how far either side of the road to load
+const RETRY_MS = 15000;     // wait this long after a failed load
 const KINDS = [
   { id: "rest", label: "REST", color: "#64d2ff" },
   { id: "gas",  label: "GAS",  color: "#32d74b" },
@@ -107,64 +100,48 @@ function tiles(stops, pos, course, now) {
   });
 }
 
-// ---------- place search (OpenStreetMap) ----------
-// Search a box that runs from you to `ahead` miles up the road, `pad` miles wide each side.
-// Direction unknown: a plain box around you. Small boxes + exact tags keep the search fast.
-function box(pos, course, aheadMi, pad) {
+// ---------- place data ----------
+// Places are baked into this site as 1-degree map tiles: data/<lat>_<lon>.json,
+// rows of [kind, lat, lon, name]. Built by scripts/build_data.py. No search server.
+const KIND_IDS = ["rest", "gas", "cfa", "mcd"], KIND_NAMES = { cfa: "Chick-fil-A", mcd: "McDonald's" };
+const tileCache = new Map();   // tile id -> stops
+let tileIndex = null;          // { built, tiles: Set }
+let indexLoading = null;
+
+// Tiles covering the road from you to MAX_MI ahead. Direction unknown: a square around you.
+function tilesNeeded(pos, course) {
   const perLat = 69.05, perLon = 69.05 * Math.cos(rad(pos.lat));
   const far = course == null ? pos : {
-    lat: pos.lat + aheadMi * Math.cos(rad(course)) / perLat,
-    lon: pos.lon + aheadMi * Math.sin(rad(course)) / perLon };
-  const p = course == null ? Math.max(pad, aheadMi / 2) : pad;
-  return "(" + [Math.min(pos.lat, far.lat) - p / perLat, Math.min(pos.lon, far.lon) - p / perLon,
-                Math.max(pos.lat, far.lat) + p / perLat, Math.max(pos.lon, far.lon) + p / perLon]
-    .map(n => n.toFixed(4)).join(",") + ")";
+    lat: pos.lat + MAX_MI * Math.cos(rad(course)) / perLat,
+    lon: pos.lon + MAX_MI * Math.sin(rad(course)) / perLon };
+  const pad = course == null ? MAX_MI / 2 : SIDE_MI, ids = [];
+  for (let la = Math.floor(Math.min(pos.lat, far.lat) - pad / perLat); la <= Math.floor(Math.max(pos.lat, far.lat) + pad / perLat); la++)
+    for (let lo = Math.floor(Math.min(pos.lon, far.lon) - pad / perLon); lo <= Math.floor(Math.max(pos.lon, far.lon) + pad / perLon); lo++)
+      ids.push(`${la}_${lo}`);
+  return ids;
 }
-function query(pos, course) {
-  const far = box(pos, course, MAX_MI, 15), near = box(pos, course, GAS_MI, 8);
-  return `[out:json][timeout:12];(
-    nwr["highway"="rest_area"]${far};
-    nwr["highway"="services"]${far};
-    nwr["amenity"="fuel"]${near};
-    nwr["amenity"="fast_food"]["brand:wikidata"="Q491516"]${far};
-    nwr["amenity"="fast_food"]["brand:wikidata"="Q38076"]${far};
-  );out center tags;`;
+async function getJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`load failed (${res.status})`);
+  return res.json();
 }
-function toStop(e) {
-  const t = e.tags || {}, lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
-  if (lat == null || lon == null) return null;
-  const brand = `${t["brand:wikidata"] || ""} ${t.brand || ""} ${t.name || ""}`.toLowerCase();
-  let kind, name;
-  if (t.highway === "rest_area" || t.highway === "services") { kind = "rest"; name = t.name || (t.highway === "services" ? "Service plaza" : "Rest area"); }
-  else if (t.amenity === "fuel") { kind = "gas"; name = t.brand || t.name || "Gas"; }
-  else if (brand.includes("q491516") || brand.includes("chick-fil-a")) { kind = "cfa"; name = "Chick-fil-A"; }
-  else if (brand.includes("q38076") || brand.includes("mcdonald")) { kind = "mcd"; name = "McDonald's"; }
-  else return null;
-  return { id: `${e.type}${e.id}`, kind, name, lat, lon };
-}
-async function askServer(url, q) {
-  const res = await fetch(url, { method: "POST", body: new URLSearchParams({ data: q }),
-                                 signal: AbortSignal.timeout(SERVER_MS) });
-  if (!res.ok) throw new Error(`busy (${res.status})`);
-  let data;
-  try { data = await res.json(); } catch { throw new Error("busy (bad reply)"); } // broken servers send a web page
-  if (!Array.isArray(data.elements)) throw new Error("busy (bad reply)");
-  if (data.remark && !data.elements.length) throw new Error("busy (timed out)"); // ran out of time = not "none ahead"
-  return data.elements.map(toStop).filter(Boolean);
-}
-async function searchPlaces(pos, course) {
-  const q = query(pos, course);
-  let lastError;
-  for (const url of SERVERS) {
-    try { return await askServer(url, q); }
-    catch (e) { lastError = e.name === "TimeoutError" ? new Error("busy (slow)") : e; }
+async function loadTile(id) {
+  if (!tileIndex) {
+    indexLoading ??= getJSON("data/index.json").finally(() => { indexLoading = null; });
+    const idx = await indexLoading;
+    tileIndex = { built: idx.built, tiles: new Set(idx.tiles) };
   }
-  throw lastError;
+  if (tileCache.has(id)) return;
+  const rows = tileIndex.tiles.has(id) ? await getJSON(`data/${id}.json`) : []; // not listed = open water or outside the US
+  tileCache.set(id, rows.map((r, i) => {
+    const kind = KIND_IDS[r[0]];
+    return { id: `${id}:${i}`, kind, lat: r[1], lon: r[2], name: r[3] || KIND_NAMES[kind] || "" };
+  }));
 }
 
 // ---------- state ----------
-const S = { pos: null, course: null, mph: null, stops: [], lastSearch: null, searching: false,
-            retryAt: 0, updated: null, error: null };
+const S = { pos: null, course: null, mph: null, stops: [], have: "", loading: false,
+            retryAt: 0, ready: false, error: null };
 const $ = id => document.getElementById(id);
 const DEMO = new URLSearchParams(location.search).has("demo");
 
@@ -173,33 +150,28 @@ function onFix(fix) { // fix: {lat, lon, heading (deg or null), speed (m/s or nu
   // Direction: trust the phone when moving; else work it out from the last fix; else keep the old one.
   if (fix.heading != null && !Number.isNaN(fix.heading) && (fix.speed ?? 0) > 2) S.course = fix.heading;
   else if (prev && miles(prev, pos) > 0.02) S.course = bearing(prev, pos);
-  S.pos = pos;
+  S.pos = pos; S.gpsError = false;
   S.mph = fix.speed != null && fix.speed >= 0 ? fix.speed * 2.23694 : null;
   render();
   maybeSearch();
 }
-function needsSearch() {
-  if (S.searching || Date.now() < S.retryAt) return false;
-  const last = S.lastSearch;
-  if (!last) return true;
-  if (miles(last.pos, S.pos) >= REFRESH_MI) return true;
-  if (last.course == null && S.course != null) return true; // first search was a guess: now we know which way
-  return last.course != null && S.course != null && angleBetween(last.course, S.course) >= REFRESH_TURN;
-}
 async function maybeSearch() {
-  if (!needsSearch()) return;
-  S.searching = true;
-  const at = { pos: S.pos, course: S.course };
+  if (!S.pos || S.loading || Date.now() < S.retryAt) return;
+  const ids = tilesNeeded(S.pos, S.course), key = ids.join(" ");
+  if (key === S.have) return; // already showing exactly these tiles
+  S.loading = true;
   try {
-    S.stops = DEMO ? demoStops() : await searchPlaces(at.pos, at.course);
-    S.lastSearch = at; S.updated = Date.now(); S.error = null;
-    if (!DEMO) try { localStorage.setItem("reststop", JSON.stringify({ stops: S.stops, updated: S.updated })); } catch {}
+    if (DEMO) S.stops = demoStops();
+    else {
+      await Promise.all(ids.map(loadTile));
+      S.stops = ids.flatMap(id => tileCache.get(id));
+    }
+    S.have = key; S.ready = true; S.error = null;
   } catch (e) {
-    S.error = navigator.onLine === false ? "no signal"
-      : e.message.startsWith("busy") ? `map servers ${e.message}` : "can't reach map servers";
+    S.error = navigator.onLine === false || e instanceof TypeError ? "no signal" : e.message;
     S.retryAt = Date.now() + RETRY_MS;
   }
-  S.searching = false;
+  S.loading = false;
   render();
 }
 
@@ -216,7 +188,7 @@ function render() {
   $("tiles").innerHTML = list.map(t => {
     const head = `<div class="kind">${t.kind.label}</div>`;
     if (!t.nearest) {
-      const msg = !S.pos ? "…" : S.updated ? "none ahead" : S.error ? "servers busy" : "searching";
+      const msg = !S.pos ? "…" : S.ready ? "none ahead" : S.error ? "no data yet" : "loading";
       return `<div class="tile" style="--c:${t.kind.color}">${head}<div class="none">${msg}</div></div>`;
     }
     const target = t.closed ? t.nextOpen?.stop : t.nearest.stop; // a closed stop is no use
@@ -228,10 +200,10 @@ function render() {
       ? `<a class="${cls}" style="--c:${t.kind.color}" href="${mapsLink(target)}">${body}</a>`
       : `<div class="${cls}" style="--c:${t.kind.color}">${body}</div>`;
   }).join("");
-  const age = S.updated ? Math.round((Date.now() - S.updated) / 60000) : null;
-  $("status").textContent = S.error ? `${S.error} · retrying`
+  $("status").textContent = S.gpsError ? "GPS lost"
+    : S.error ? `${S.error} · retrying`
     : !S.pos ? "waiting for GPS"
-    : age == null ? "searching…" : age < 1 ? "updated just now" : `updated ${age} min ago`;
+    : !S.ready ? "loading…" : tileIndex ? `places as of ${tileIndex.built}` : "demo";
 }
 
 // ---------- start ----------
@@ -252,16 +224,12 @@ function start() {
       if (err.code === err.PERMISSION_DENIED) {
         $("start").hidden = false;
         $("startMsg").textContent = "Location is blocked. Allow it for this site in your browser settings, then reload.";
-      } else { S.error = "no GPS fix"; render(); }
+      } else { S.gpsError = true; render(); }
     },
     { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
 }
 $("go").addEventListener("click", start);
-setInterval(() => { render(); if (S.pos) maybeSearch(); }, 30000); // refreshes "updated N min ago"; retries a failed search even when parked
-if (!DEMO) try { // show the last good results straight away after a reload
-  const saved = JSON.parse(localStorage.getItem("reststop"));
-  if (saved && Date.now() - saved.updated < CACHE_HOURS * 3600000) { S.stops = saved.stops; S.updated = saved.updated; }
-} catch {}
+setInterval(maybeSearch, 5000); // retries a failed load even when parked
 render();
 if (DEMO) start();
 
