@@ -7,7 +7,7 @@ Everything is in `index.html`. No build, no accounts, no keys.
 | What | How |
 |---|---|
 | Location + direction | The browser's GPS |
-| Places | OpenStreetMap (Overpass), free |
+| Places | OpenStreetMap (Overpass), free. Three public servers, tried in turn |
 | Refresh | Re-sorts every GPS tick; searches again every 2 miles or on a big turn |
 | Closed | Chick-fil-A on Sunday |
 
@@ -19,6 +19,7 @@ Everything is in `index.html`. No build, no accounts, no keys.
 
 ## Limits
 - Needs signal to search. Keeps showing the last results without it.
+- The free map servers get busy. The page retries every 30 s and says so at the bottom.
 - Parked = direction unknown, so it shows stops all around you until you move.
 - Screen can still sleep on old iPhones (before iOS 16.4).
 - The Swift app this replaced is in commit `27a08c2`.
