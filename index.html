@@ -33,6 +33,14 @@
   .closed .name { color: #ff453a; }
   .next { font-size: clamp(.95rem, 3.6vmin, 1.4rem); font-weight: 600; }
   .dim { opacity: .45; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; padding: 8px 0;
+    color: #fff; text-decoration: none; border-top: 1px solid #333; white-space: nowrap; }
+  .row:active { background: #2a2a2a; }
+  .rl { font-size: clamp(1rem, 4.4vmin, 1.8rem); font-weight: 800; color: #8a8a8a; }
+  .rm { font-size: clamp(1.7rem, 8.5vmin, 4rem); font-weight: 900; line-height: 1; }
+  .rm small { font-size: .4em; font-weight: 700; color: #8a8a8a; }
+  .rs { font-size: clamp(1rem, 4.4vmin, 1.8rem); font-weight: 700; color: #8a8a8a; }
+  .red { color: #ff453a; }
   .none { font-size: clamp(1.1rem, 4.5vmin, 1.8rem); color: #8a8a8a; margin-top: 6px; }
   #start { position: fixed; inset: 0; background: #0a0a0a; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 18px; padding: 24px; text-align: center; }
@@ -49,7 +57,7 @@
 <div id="start">
   <h1>Rest Stop</h1>
   <button id="go">START</button>
-  <p id="startMsg">Shows the nearest rest area, gas, Chick-fil-A and McDonald's ahead of you. Needs your location.</p>
+  <p id="startMsg">Shows the nearest rest area, gas and food ahead of you. Needs your location.</p>
 </div>
 <script>
 "use strict";
@@ -58,12 +66,14 @@ const CONE_DEG = 45;        // how far off your direction still counts as "ahead
 const MAX_MI = 50;          // ignore anything further
 const SIDE_MI = 15;         // how far either side of the road to load
 const RETRY_MS = 15000;     // wait this long after a failed load
-const KINDS = [
-  { id: "rest", label: "REST", color: "#64d2ff" },
-  { id: "gas",  label: "GAS",  color: "#32d74b" },
-  { id: "cfa",  label: "CFA",  color: "#ff453a" },
-  { id: "mcd",  label: "McD",  color: "#ffd60a" },
+// One entry per tile. A tile with two kinds shows one row for each.
+const TILES = [
+  { label: "REST", color: "#64d2ff", kinds: ["rest"] },
+  { label: "GAS",  color: "#32d74b", kinds: ["gas"] },     // Buc-ee's, Love's, Casey's only
+  { label: "FOOD", color: "#ff453a", kinds: ["cfa", "sonic"] },
+  { label: "McD",  color: "#ffd60a", kinds: ["mcd"] },
 ];
+const ROW_LABEL = { cfa: "CFA", sonic: "SONIC" };
 
 // ---------- geometry ----------
 const rad = d => d * Math.PI / 180;
@@ -91,19 +101,20 @@ function ahead(stops, pos, course) {
 function isClosed(stop, now) { return stop.kind === "cfa" && now.getDay() === 0; } // Chick-fil-A: never open Sunday
 function tiles(stops, pos, course, now) {
   const hits = ahead(stops, pos, course);
-  return KINDS.map(k => {
-    const mine = hits.filter(h => h.stop.kind === k.id);
+  return TILES.map(tile => ({ tile, parts: tile.kinds.map(kind => {
+    const mine = hits.filter(h => h.stop.kind === kind);
     const nearest = mine[0] || null;
     const closed = !!nearest && isClosed(nearest.stop, now);
     const nextOpen = closed ? (mine.slice(1).find(h => !isClosed(h.stop, now)) || null) : null;
-    return { kind: k, nearest, closed, nextOpen };
-  });
+    return { kind, nearest, closed, nextOpen };
+  }) }));
 }
 
 // ---------- place data ----------
 // Places are baked into this site as 1-degree map tiles: data/<lat>_<lon>.json,
 // rows of [kind, lat, lon, name]. Built by scripts/build_data.py. No search server.
-const KIND_IDS = ["rest", "gas", "cfa", "mcd"], KIND_NAMES = { cfa: "Chick-fil-A", mcd: "McDonald's" };
+const KIND_IDS = ["rest", "gas", "cfa", "mcd", "sonic"];
+const KIND_NAMES = { cfa: "Chick-fil-A", mcd: "McDonald's", sonic: "Sonic" };
 const tileCache = new Map();   // tile id -> stops
 let tileIndex = null;          // { built, tiles: Set }
 let indexLoading = null;
@@ -184,21 +195,28 @@ const compass = d => ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(d /
 function render() {
   $("dir").textContent = S.course == null ? "—" : `${compass(S.course)} ▲`;
   $("mph").textContent = S.mph == null ? "" : `${Math.round(S.mph)} mph`;
-  const list = S.pos ? tiles(S.stops, S.pos, S.course, new Date()) : KINDS.map(k => ({ kind: k }));
-  $("tiles").innerHTML = list.map(t => {
-    const head = `<div class="kind">${t.kind.label}</div>`;
-    if (!t.nearest) {
-      const msg = !S.pos ? "…" : S.ready ? "none ahead" : S.error ? "no data yet" : "loading";
-      return `<div class="tile" style="--c:${t.kind.color}">${head}<div class="none">${msg}</div></div>`;
+  const list = S.pos ? tiles(S.stops, S.pos, S.course, new Date())
+    : TILES.map(tile => ({ tile, parts: tile.kinds.map(kind => ({ kind })) }));
+  const empty = !S.pos ? "…" : S.ready ? "none ahead" : S.error ? "no data yet" : "loading";
+  $("tiles").innerHTML = list.map(({ tile, parts }) => {
+    const style = `style="--c:${tile.color}"`, head = `<div class="kind">${tile.label}</div>`;
+    if (parts.length > 1) { // one row per kind, each its own tap target
+      return `<div class="tile" ${style}>${head}${parts.map(t => {
+        const label = `<span class="rl">${ROW_LABEL[t.kind]}</span>`;
+        if (!t.nearest) return `<div class="row">${label}<span class="rs">${empty === "none ahead" ? "none" : empty}</span></div>`;
+        if (t.closed) return `<div class="row dim">${label}<span class="rs red">CLOSED</span></div>`;
+        return `<a class="row" href="${mapsLink(t.nearest.stop)}">${label}<span class="rm">${fmt(t.nearest.mi)}</span></a>`;
+      }).join("")}</div>`;
     }
+    const t = parts[0];
+    if (!t.nearest) return `<div class="tile" ${style}>${head}<div class="none">${empty}</div></div>`;
     const target = t.closed ? t.nextOpen?.stop : t.nearest.stop; // a closed stop is no use
     const cls = `tile${t.closed ? " closed" : ""}${t.closed && !t.nextOpen ? " dim" : ""}`;
     const body = `${head}<div class="miles">${fmt(t.nearest.mi)}</div>
       <div class="name">${t.closed ? "CLOSED" : esc(t.nearest.stop.name)}</div>
       ${t.nextOpen ? `<div class="next">open in ${fmt(t.nextOpen.mi)}</div>` : ""}`;
-    return target
-      ? `<a class="${cls}" style="--c:${t.kind.color}" href="${mapsLink(target)}">${body}</a>`
-      : `<div class="${cls}" style="--c:${t.kind.color}">${body}</div>`;
+    return target ? `<a class="${cls}" ${style} href="${mapsLink(target)}">${body}</a>`
+                  : `<div class="${cls}" ${style}>${body}</div>`;
   }).join("");
   $("status").textContent = S.gpsError ? "GPS lost"
     : S.error ? `${S.error} · retrying`
@@ -237,9 +255,9 @@ if (DEMO) start();
 function demoStops() {
   const s = (id, kind, name, lat) => ({ id, kind, name, lat, lon: -85.86 });
   return [s("r1", "rest", "Rest area", 37.874), s("r2", "rest", "Rest area", 38.15), s("r0", "rest", "Behind you", 37.6),
-          s("g1", "gas", "Shell", 37.758), s("g2", "gas", "Pilot", 37.95),
+          s("g1", "gas", "Love's", 37.758), s("g2", "gas", "Casey's", 37.95),
           s("c1", "cfa", "Chick-fil-A", 37.83), s("c2", "cfa", "Chick-fil-A", 38.2),
-          s("m1", "mcd", "McDonald's", 37.96)];
+          s("m1", "mcd", "McDonald's", 37.96), s("s1", "sonic", "Sonic", 37.79)];
 }
 function runDemo() {
   let lat = 37.70;
